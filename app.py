@@ -1,0 +1,138 @@
+import time
+from datetime import date, datetime, timedelta
+from io import BytesIO
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+import streamlit as st
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+NY = ZoneInfo("America/New_York")
+API = "https://api.compsapi.com/v1/sold"
+
+st.set_page_config(page_title="Poshmark Sold Collector", layout="wide")
+st.title("Poshmark Sold Collector")
+
+if st.text_input("Mật khẩu", type="password") != st.secrets["APP_PASSWORD"]:
+    st.stop()
+
+today = datetime.now(NY).date()
+c1, c2, c3 = st.columns(3)
+start = c1.date_input("Ngày bắt đầu (giờ New York)", today - timedelta(days=1), format="DD/MM/YYYY")
+end = c2.date_input("Ngày kết thúc", today - timedelta(days=1), format="DD/MM/YYYY")
+limit = c3.number_input("Số request tối đa", 1, 500, 40)
+refresh = st.checkbox("Thu thập lại toàn bộ (tốn thêm credit)")
+
+
+def collect(start: date, end: date, limit: int, refresh: bool):
+    cache = st.session_state.setdefault("cache", {})
+    if refresh:
+        for k in [k for k in cache if k[:2] == (start, end)]:
+            del cache[k]
+    items, seen, page, used = [], set(), 1, 0
+    status = st.empty()
+    while True:
+        key = (start, end, page)
+        if key not in cache:
+            if used >= limit:
+                return items, used, "Đã chạm giới hạn request. Tăng giới hạn rồi bấm lại."
+            if used:
+                time.sleep(7)  # gói free: 10 request/phút
+            try:
+                r = requests.get(
+                    API,
+                    headers={"Authorization": f"Bearer {st.secrets['COMPSAPI_KEY']}"},
+                    params={"source": "poshmark", "q": "gildan", "page": page,
+                            "start": str(start), "end": str(end + timedelta(days=1))},
+                    timeout=60,
+                )
+                used += 1
+                if r.status_code != 200:
+                    return items, used, f"API báo lỗi {r.status_code}: {r.text[:300]}"
+                cache[key] = r.json()
+            except (requests.RequestException, ValueError) as e:
+                return items, used, f"Lỗi mạng hoặc dữ liệu: {e}"
+        data = cache[key]
+        new = 0
+        for x in data.get("items", []):
+            uid = (x["item_id"], x["last_sold"])
+            if uid not in seen:
+                seen.add(uid)
+                items.append(x)
+                new += 1
+        status.info(f"Trang {page}: đã có {len(items)} kết quả")
+        if not data.get("next_page"):
+            return items, used, None
+        if new == 0:
+            return items, used, "Trang bị lặp, chưa lấy được hết."
+        page += 1
+
+
+def to_table(items, start, end):
+    rows = []
+    for x in items:
+        t = datetime.fromisoformat(x["last_sold"].replace("Z", "+00:00")).astimezone(NY)
+        if not start <= t.date() <= end or (x.get("brand") or "").lower() != "gildan":
+            continue
+        raw = x.get("raw") or {}
+        ex = raw.get("extras") or {}
+        rows.append({
+            "Listing ID": x["item_id"], "Title": x.get("title"), "Brand": x.get("brand"),
+            "Condition": x.get("condition"), "Sold Price": x.get("price"),
+            "Original Price": raw.get("original_list_price"),
+            "Sold At (NY)": t.strftime("%Y-%m-%d %H:%M:%S"), "Sold Date": str(t.date()),
+            "Size": x.get("size"), "Color": ", ".join(ex.get("colors") or []),
+            "Category": x.get("category"), "Units Sold": x.get("units_sold"),
+            "Image URL": x.get("image"), "Listing URL": x.get("url"),
+            "Seller": ex.get("seller"), "Description": ex.get("description"),
+            "Keyword": "gildan",
+        })
+    return pd.DataFrame(rows).replace(ILLEGAL_CHARACTERS_RE, "", regex=True)
+
+
+def to_excel(df):
+    filtered = df[(df["Condition"] == "new_with_tags") & df["Sold Price"].between(15, 40)]
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        for sheet, d in [("NWT_15_40", filtered), ("Tat_ca_Gildan", df)]:
+            d.to_excel(w, sheet_name=sheet, index=False)
+            for row in w.sheets[sheet].iter_rows(min_row=2):
+                for c in row:
+                    if isinstance(c.value, str):
+                        c.data_type = "s"  # không để tiêu đề bị hiểu là công thức
+                        if c.value.startswith("https://"):
+                            c.hyperlink = c.value
+                            c.style = "Hyperlink"
+    return buf.getvalue(), len(filtered)
+
+
+if st.button("Bắt đầu thu thập", type="primary"):
+    if end < start:
+        st.error("Ngày kết thúc phải bằng hoặc sau ngày bắt đầu.")
+    elif (end - start).days > 29:
+        st.error("Chỉ chọn tối đa 30 ngày.")
+    else:
+        items, used, problem = collect(start, end, limit, refresh)
+        st.session_state["result"] = (start, end, to_table(items, start, end), used, problem)
+
+if "result" in st.session_state:
+    s, e, df, used, problem = st.session_state["result"]
+    if problem:
+        st.warning(f"CHƯA ĐỦ. {problem}")
+    else:
+        st.success("Đã lấy hết các trang API trả về.")
+    if df.empty:
+        st.write("Không có kết quả Gildan cho khoảng ngày này.")
+    else:
+        data, n_filtered = to_excel(df)
+        m = st.columns(4)
+        m[0].metric("Giao dịch Gildan", len(df))
+        m[1].metric("NWT $15–40", n_filtered)
+        m[2].metric("Listing duy nhất", df["Listing ID"].nunique())
+        m[3].metric("Request đã dùng", used)
+        st.download_button("Tải file Excel", data, f"gildan_{s}_{e}.xlsx")
+        st.dataframe(df, hide_index=True, column_config={
+            "Image URL": st.column_config.LinkColumn(),
+            "Listing URL": st.column_config.LinkColumn(),
+        })
