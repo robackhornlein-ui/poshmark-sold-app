@@ -116,7 +116,11 @@ def to_table(items, start, end, brands, extra):
     return table
 
 
-def to_excel(df, low, high, nwt_only, excluded):
+def brand_key(name):  # "Bella+Canvas", "bella canvas" được coi là một
+    return re.sub(r"[\W_]", "", str(name)).lower()
+
+
+def filter_rows(df, low, high, nwt_only, excluded):
     filtered = df[df["Sold Price"].between(low, high)]
     names = [re.escape(b.strip().replace("’", "'")) for b in excluded.split(",") if b.strip()]
     if names:  # bỏ áo hãng khỏi Da_loc, sheet Tat_ca vẫn giữ đủ
@@ -124,6 +128,10 @@ def to_excel(df, low, high, nwt_only, excluded):
         filtered = filtered[~brand.str.contains(rf"(?<!\w)(?:{'|'.join(names)})(?!\w)", case=False, regex=True)]
     if nwt_only:
         filtered = filtered[filtered["Condition"] == "new_with_tags"]
+    return filtered
+
+
+def to_excel(df, filtered):
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
         for sheet, d in [("Da_loc", filtered), ("Tat_ca", df)]:
@@ -135,7 +143,7 @@ def to_excel(df, low, high, nwt_only, excluded):
                         if c.value.startswith("https://"):
                             c.hyperlink = c.value
                             c.style = "Hyperlink"
-    return buf.getvalue(), filtered
+    return buf.getvalue()
 
 
 if st.button("Bắt đầu thu thập", type="primary"):
@@ -171,7 +179,22 @@ if "result" in st.session_state:
             "Nike, Adidas, Under Armour, Puma, Disney, Harley-Davidson, Carhartt, Champion, "
             "Columbia, The North Face, Patagonia, Levi's, American Eagle, Old Navy, Gap, "
             "Victoria's Secret, PINK, Hollister, Ralph Lauren, Tommy Hilfiger, Lululemon")
-        data, filtered = to_excel(df, low, high, nwt_only, excluded)
+        filtered = filter_rows(df, low, high, nwt_only, excluded)
+
+        st.subheader("Chọn brand muốn tải về")
+        keys = filtered["Brand"].fillna("").map(brand_key)
+        names = filtered["Brand"].fillna("").replace("", "(Không ghi brand)")
+        choices = (pd.DataFrame({"key": keys, "Brand": names}).groupby("key")
+                   .agg(**{"Brand": ("Brand", "first"), "Số áo": ("Brand", "size")})
+                   .sort_values("Số áo", ascending=False))
+        select_all = st.checkbox("Tích tất cả brand")
+        ticked = {brand_key(b) for b in (
+            "Gildan", "Comfort Colors", "Bella+Canvas", "Leeann M", "Jaci H", "Carmen D",
+            "memecantu54", "Crazy Dog T-Shirts", "Hanes", "Boutique", "Botique", "Fast Fashion")} | {""}
+        choices.insert(0, "Chọn", True if select_all else choices.index.isin(ticked))
+        picked = st.data_editor(choices, hide_index=True, disabled=["Brand", "Số áo"])
+        filtered = filtered[keys.isin(picked.index[picked["Chọn"].astype(bool)])]
+        data = to_excel(df, filtered)
         m = st.columns(4)
         m[0].metric("Tổng giao dịch", len(df))
         m[1].metric("Khớp bộ lọc", len(filtered))
