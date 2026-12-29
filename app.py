@@ -208,10 +208,17 @@ if "result" in st.session_state:
                  .rename(columns={"total": "Số dòng", "pod": "Có dấu hiệu POD"}))
         st.subheader("Hiệu quả theo từ khóa")
         st.dataframe(stats)
-        st.dataframe(filtered, hide_index=True, column_config={
+        view = filtered.copy()
+        view.insert(0, "Ảnh", view["Image URL"])  # chỉ thêm trên web, file Excel giữ nguyên
+        options = dict(hide_index=True, column_config={
+            "Ảnh": st.column_config.ImageColumn(width="small"),
             "Image URL": st.column_config.LinkColumn(),
             "Listing URL": st.column_config.LinkColumn(),
         })
+        try:
+            st.dataframe(view, row_height=100, **options)
+        except TypeError:  # Streamlit bản cũ chưa chỉnh được chiều cao dòng
+            st.dataframe(view, **options)
 
 
 st.header("Hỏi Claude về dữ liệu")
