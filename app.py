@@ -29,8 +29,13 @@ kw_text = st.text_input("Từ khóa thêm (không bắt buộc)", "")
 keep_all = st.checkbox("Giữ mọi brand (được nhiều áo hơn)", value=True)
 
 
+@st.cache_resource
+def store():  # nằm trên máy chủ: đóng tab hay tải lại trang vẫn còn
+    return {"cache": {}, "history": []}
+
+
 def collect(start, end, keywords, limit, refresh):
-    cache = st.session_state.setdefault("cache", {})
+    cache = store()["cache"]
     if refresh:
         for k in [k for k in cache if k[:2] == (start, end)]:
             del cache[k]
@@ -159,7 +164,20 @@ if st.button("Bắt đầu thu thập", type="primary"):
             st.stop()
         extra = {k.strip().lower() for k in kw_text.split(",") if k.strip()}
         items, used, problem = collect(start, end, keywords, limit, refresh)
-        st.session_state["result"] = (start, end, to_table(items, start, end, set() if keep_all else brands, extra), used, problem)
+        result = (start, end, to_table(items, start, end, set() if keep_all else brands, extra), used, problem)
+        st.session_state["result"] = result
+        if not result[2].empty:
+            history = store()["history"]
+            label = (f"{datetime.now(ZoneInfo('Asia/Ho_Chi_Minh')):%d/%m %H:%M:%S} | sold {start:%d/%m} - {end:%d/%m} | "
+                     f"{len(result[2])} dòng" + (" | CHƯA ĐỦ" if problem else ""))
+            history.insert(0, (label, result))
+            del history[20:]  # giữ 20 lần gần nhất
+
+if store()["history"]:
+    saved = dict(store()["history"])
+    choice = st.selectbox("Lịch sử các lần thu thập", list(saved))
+    if st.button("Mở lại (không tốn credit)"):
+        st.session_state["result"] = (*saved[choice][:3], 0, saved[choice][4])
 
 if "result" in st.session_state:
     s, e, df, used, problem = st.session_state["result"]
@@ -210,7 +228,7 @@ if "result" in st.session_state:
         st.dataframe(stats)
         view = filtered.copy()
         view.insert(0, "Ảnh", view["Image URL"])  # chỉ thêm trên web, file Excel giữ nguyên
-        options = dict(hide_index=True, column_config={
+        options = dict(hide_index=True, height=800, column_config={
             "Ảnh": st.column_config.ImageColumn(width="small"),
             "Image URL": st.column_config.LinkColumn(),
             "Listing URL": st.column_config.LinkColumn(),
