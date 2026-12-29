@@ -105,17 +105,14 @@ def to_table(items, start, end, brands, extra):
             "Category": x.get("category"), "Units Sold": x.get("units_sold"),
             "Image URL": x.get("image"), "Listing URL": x.get("url"),
             "Seller": ex.get("seller"), "Description": ex.get("description"),
-            "Keyword": ", ".join(x["_kws"]), "Days To Sell": raw.get("days_on_market"),
+            "Keyword": ", ".join(x["_kws"]),
         })
     table = pd.DataFrame(rows).replace(ILLEGAL_CHARACTERS_RE, "", regex=True)
     if not table.empty:  # bỏ đồ trẻ em và dáng ôm
         bad = (table["Category"].fillna("").str.startswith("Kids")
                | table["Title"].fillna("").str.contains(r"""baby\s?tee|fitted|slim[ -]fit|\byouth\b|\bkids?\b|\btoddler|\binfant|\bonesie|\b(?:girls|boys)[’'](?!\w)|\b(?:girls|boys) (?:size|sz)\b|\blittle (?:girls|boys)\b""", case=False, regex=True))
         table = table[~bad]
-    if not table.empty:  # chỉ đánh dấu, không loại dòng nào
-        text = table["Title"].fillna("").astype(str) + " " + table["Description"].fillna("").astype(str)
-        hint = r"gildan|comfort colors|bella.{0,3}canvas|print(?:ed)?[ -](?:on|to)[ -](?:demand|order)|\bDTG\b|\bDTF\b|printed in (?:the )?USA|unisex"
-        table["POD?"] = text.str.contains(hint, case=False, regex=True).map({True: "Có dấu hiệu", False: "Cần xem"})
+    if not table.empty:
         # giao dịch mới nhất lên đầu, không phụ thuộc brand/từ khóa
         table = table.sort_values("Sold At (NY)", ascending=False, kind="stable", ignore_index=True)
     return table
@@ -219,11 +216,8 @@ if "result" in st.session_state:
         m[2].metric("Listing duy nhất", df["Listing ID"].nunique())
         m[3].metric("Request đã dùng", used)
         st.download_button("Tải file Excel", data, f"sold_{s}_{e}.xlsx")
-        stats = (df.assign(kw=df["Keyword"].str.split(", ")).explode("kw")
-                 .groupby("kw")["POD?"]
-                 .agg(total="size", pod=lambda c: (c == "Có dấu hiệu").sum())
-                 .sort_values("pod", ascending=False)
-                 .rename(columns={"total": "Số dòng", "pod": "Có dấu hiệu POD"}))
+        stats = (df["Keyword"].str.split(", ").explode().value_counts()
+                 .rename_axis("Từ khóa").rename("Số dòng"))
         st.subheader("Hiệu quả theo từ khóa")
         st.dataframe(stats)
         view = filtered.copy()
