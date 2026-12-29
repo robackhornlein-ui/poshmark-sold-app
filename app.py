@@ -25,6 +25,7 @@ limit = c3.number_input("Số request tối đa", 1, 500, 40)
 refresh = st.checkbox("Thu thập lại toàn bộ (tốn thêm credit)")
 brand_text = st.text_input("Brand cần lấy (cách nhau bằng dấu phẩy)", "Gildan")
 kw_text = st.text_input("Từ khóa thêm (không bắt buộc)", "")
+keep_all = st.checkbox("Giữ mọi brand (được nhiều áo hơn)", value=True)
 
 
 def collect(start, end, keywords, limit, refresh):
@@ -77,12 +78,15 @@ def collect(start, end, keywords, limit, refresh):
     return items, used, None
 
 
-def to_table(items, start, end, brands):
+def to_table(items, start, end, brands, extra):
     rows = []
     for x in items:
         x = {**x, "brand": " ".join((x.get("brand") or "").split())}
         t = datetime.fromisoformat(x["last_sold"].replace("Z", "+00:00")).astimezone(NY)
-        if not start <= t.date() <= end or (brands and x.get("brand") and x["brand"].lower() not in brands):
+        # lọc brand chỉ áp dụng cho dòng không được tìm ra bằng từ khóa thêm
+        by_kw = not extra.isdisjoint(x["_kws"])
+        wrong_brand = brands and x["brand"] and x["brand"].lower() not in brands
+        if not start <= t.date() <= end or (wrong_brand and not by_kw):
             continue
         raw = x.get("raw") or {}
         ex = raw.get("extras") or {}
@@ -106,6 +110,8 @@ def to_table(items, start, end, brands):
         text = table["Title"].fillna("").astype(str) + " " + table["Description"].fillna("").astype(str)
         hint = r"gildan|comfort colors|bella.{0,3}canvas|print(?:ed)?[ -](?:on|to)[ -](?:demand|order)|\bDTG\b|\bDTF\b|printed in (?:the )?USA|unisex"
         table["POD?"] = text.str.contains(hint, case=False, regex=True).map({True: "Có dấu hiệu", False: "Cần xem"})
+        # giao dịch mới nhất lên đầu, không phụ thuộc brand/từ khóa
+        table = table.sort_values("Sold At (NY)", ascending=False, kind="stable", ignore_index=True)
     return table
 
 
@@ -138,8 +144,9 @@ if st.button("Bắt đầu thu thập", type="primary"):
         if not keywords:
             st.error("Điền ít nhất một brand hoặc từ khóa.")
             st.stop()
+        extra = {k.strip().lower() for k in kw_text.split(",") if k.strip()}
         items, used, problem = collect(start, end, keywords, limit, refresh)
-        st.session_state["result"] = (start, end, to_table(items, start, end, brands), used, problem)
+        st.session_state["result"] = (start, end, to_table(items, start, end, set() if keep_all else brands, extra), used, problem)
 
 if "result" in st.session_state:
     s, e, df, used, problem = st.session_state["result"]
@@ -161,6 +168,13 @@ if "result" in st.session_state:
         m[2].metric("Listing duy nhất", df["Listing ID"].nunique())
         m[3].metric("Request đã dùng", used)
         st.download_button("Tải file Excel", data, f"sold_{s}_{e}.xlsx")
+        stats = (df.assign(kw=df["Keyword"].str.split(", ")).explode("kw")
+                 .groupby("kw")["POD?"]
+                 .agg(total="size", pod=lambda c: (c == "Có dấu hiệu").sum())
+                 .sort_values("pod", ascending=False)
+                 .rename(columns={"total": "Số dòng", "pod": "Có dấu hiệu POD"}))
+        st.subheader("Hiệu quả theo từ khóa")
+        st.dataframe(stats)
         st.dataframe(filtered, hide_index=True, column_config={
             "Image URL": st.column_config.LinkColumn(),
             "Listing URL": st.column_config.LinkColumn(),
