@@ -1,3 +1,4 @@
+import re
 import time
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -115,8 +116,12 @@ def to_table(items, start, end, brands, extra):
     return table
 
 
-def to_excel(df, low, high, nwt_only):
+def to_excel(df, low, high, nwt_only, excluded):
     filtered = df[df["Sold Price"].between(low, high)]
+    names = [re.escape(b.strip().replace("’", "'")) for b in excluded.split(",") if b.strip()]
+    if names:  # bỏ áo hãng khỏi Da_loc, sheet Tat_ca vẫn giữ đủ
+        brand = filtered["Brand"].fillna("").str.replace("’", "'")
+        filtered = filtered[~brand.str.contains(rf"(?<!\w)(?:{'|'.join(names)})(?!\w)", case=False, regex=True)]
     if nwt_only:
         filtered = filtered[filtered["Condition"] == "new_with_tags"]
     buf = BytesIO()
@@ -161,7 +166,12 @@ if "result" in st.session_state:
         low = f1.number_input("Giá từ ($)", 0, 10000, 15)
         high = f2.number_input("Giá đến ($)", 0, 10000, 40)
         nwt_only = f3.checkbox("Chỉ hàng mới còn tag (NWT)", value=True)
-        data, filtered = to_excel(df, low, high, nwt_only)
+        excluded = st.text_area(
+            "Brand cần loại (cách nhau bằng dấu phẩy)",
+            "Nike, Adidas, Under Armour, Puma, Disney, Harley-Davidson, Carhartt, Champion, "
+            "Columbia, The North Face, Patagonia, Levi's, American Eagle, Old Navy, Gap, "
+            "Victoria's Secret, PINK, Hollister, Ralph Lauren, Tommy Hilfiger, Lululemon")
+        data, filtered = to_excel(df, low, high, nwt_only, excluded)
         m = st.columns(4)
         m[0].metric("Tổng giao dịch", len(df))
         m[1].metric("Khớp bộ lọc", len(filtered))
