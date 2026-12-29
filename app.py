@@ -25,6 +25,7 @@ limit = c3.number_input("Số request tối đa", 1, 500, 40)
 refresh = st.checkbox("Thu thập lại toàn bộ (tốn thêm credit)")
 kw_text = st.text_input("Từ khóa (cách nhau bằng dấu phẩy)", "graphic tee, graphic t-shirt, graphic sweatshirt, graphic hoodie, gildan")
 brand_text = st.text_input("Chỉ lấy brand (bỏ trống = tất cả brand)", "")
+skip_text = st.text_area("Loại trừ brand", "Louis Vuitton, Gucci, Chanel, Prada, Dior, Versace, Balenciaga, Burberry, Hermes, Fendi, Coach, Michael Kors, Kate Spade, Diesel, Bape, Stussy, Nike, adidas, Jordan, Under Armour, Puma, lululemon athletica, Patagonia, The North Face, Columbia, Carhartt, Champion, Ralph Lauren, Polo Ralph Lauren, Polo by Ralph Lauren, Lauren Ralph Lauren, Tommy Hilfiger, Calvin Klein, Levi's, Lucky Brand, American Eagle Outfitters, Aerie, Hollister, Abercrombie & Fitch, Aeropostale, PINK Victoria's Secret, Victoria's Secret, Old Navy, Gap, H&M, Zara, SHEIN, Uniqlo, Urban Outfitters, Free People, We The Free, Madewell, J. Crew, Vineyard Vines, Disney, Marvel, Harley-Davidson, Affliction")
 
 
 def collect(start, end, keywords, limit, refresh):
@@ -32,7 +33,7 @@ def collect(start, end, keywords, limit, refresh):
     if refresh:
         for k in [k for k in cache if k[:2] == (start, end)]:
             del cache[k]
-    items, seen, used = [], set(), 0
+    items, seen, used = [], {}, 0
     status = st.empty()
     for kw in keywords:
         page = 1
@@ -62,9 +63,11 @@ def collect(start, end, keywords, limit, refresh):
             for x in data.get("items", []):
                 uid = (x["item_id"], x["last_sold"])
                 if uid not in seen:
-                    seen.add(uid)
-                    items.append({**x, "_kw": kw})
+                    seen[uid] = {**x, "_kws": [kw]}
+                    items.append(seen[uid])
                     new += 1
+                elif kw not in seen[uid]["_kws"]:
+                    seen[uid]["_kws"].append(kw)  # giữ dòng đầu, gộp từ khóa
             status.info(f"Từ khóa '{kw}', trang {page}: tổng {len(items)} kết quả")
             if not data.get("next_page"):
                 break
@@ -75,11 +78,13 @@ def collect(start, end, keywords, limit, refresh):
     return items, used, None
 
 
-def to_table(items, start, end, brands):
+def to_table(items, start, end, brands, skip):
     rows = []
     for x in items:
+        x = {**x, "brand": " ".join((x.get("brand") or "").split())}
         t = datetime.fromisoformat(x["last_sold"].replace("Z", "+00:00")).astimezone(NY)
-        if not start <= t.date() <= end or (brands and (x.get("brand") or "").lower() not in brands):
+        if not start <= t.date() <= end or (brands and x.get("brand") and x["brand"].lower() not in brands) \
+                or (x.get("brand") or "").lower() in skip:
             continue
         raw = x.get("raw") or {}
         ex = raw.get("extras") or {}
@@ -92,9 +97,37 @@ def to_table(items, start, end, brands):
             "Category": x.get("category"), "Units Sold": x.get("units_sold"),
             "Image URL": x.get("image"), "Listing URL": x.get("url"),
             "Seller": ex.get("seller"), "Description": ex.get("description"),
-            "Keyword": x["_kw"], "Days To Sell": raw.get("days_on_market"),
+            "Keyword": ", ".join(x["_kws"]), "Days To Sell": raw.get("days_on_market"),
         })
-    return pd.DataFrame(rows).replace(ILLEGAL_CHARACTERS_RE, "", regex=True)
+    table = pd.DataFrame(rows).replace(ILLEGAL_CHARACTERS_RE, "", regex=True)
+    if not table.empty:  # bỏ đồ trẻ em và dáng ôm
+        bad = (table["Category"].fillna("").str.startswith("Kids")
+               | table["Title"].fillna("").str.contains(r"""baby\s?tee|fitted|slim[ -]fit|\byouth\b|\bkids?\b|\btoddler|\binfant|\bonesie|\b(?:girls|boys)[’'](?!\w)|\b(?:girls|boys) (?:size|sz)\b|\blittle (?:girls|boys)\b""", case=False, regex=True))
+        table = table[~bad]
+    if not table.empty:  # chỉ đánh dấu, không loại dòng nào
+        text = table["Title"].fillna("").astype(str) + " " + table["Description"].fillna("").astype(str)
+        hint = r"gildan|comfort colors|bella.{0,3}canvas|print(?:ed)?[ -](?:on|to)[ -](?:demand|order)|\bDTG\b|\bDTF\b|printed in (?:the )?USA|unisex"
+        table["POD?"] = text.str.contains(hint, case=False, regex=True).map({True: "Có dấu hiệu", False: "Cần xem"})
+    return table
+
+
+def own_brands(df):
+    """Brand có vẻ là brand riêng: tên giống tên shop, hoặc bán lặp lại mà chỉ 1 shop dùng."""
+    clean = lambda v: "".join(c for c in str(v).lower() if c.isalnum())
+    blanks = {"gildan", "comfortcolors", "bellacanvas", "hanes", "unbranded", "none", "nan", ""}
+    out = []
+    for brand, g in df.groupby("Brand"):
+        b = clean(brand)
+        if b in blanks:
+            continue
+        sellers = [str(v) for v in g["Seller"].dropna().unique()]
+        like_shop = len(b) >= 4 and any(b[:5] in clean(v) or clean(v)[:5] == b[:5] for v in sellers if clean(v))
+        repeat = len(g) >= 2 and len(sellers) == 1
+        if len(sellers) <= 2 and (like_shop or repeat):
+            out.append({"Brand": brand, "So_sale": len(g), "Shop": ", ".join(sellers),
+                        "Link_shop": f"https://poshmark.com/closet/{sellers[0]}" if sellers else "",
+                        "Vi_du": g["Title"].iloc[0]})
+    return pd.DataFrame(out)
 
 
 def to_excel(df, low, high, nwt_only):
@@ -112,6 +145,22 @@ def to_excel(df, low, high, nwt_only):
                         if c.value.startswith("https://"):
                             c.hyperlink = c.value
                             c.style = "Hyperlink"
+        own = own_brands(df)
+        if not own.empty:
+            own.sort_values("So_sale", ascending=False).to_excel(w, sheet_name="Brand_rieng", index=False)
+            for row in w.sheets["Brand_rieng"].iter_rows(min_row=2):
+                for c in row:
+                    if isinstance(c.value, str):
+                        c.data_type = "s"
+                        if c.value.startswith("https://"):
+                            c.hyperlink = c.value
+                            c.style = "Hyperlink"
+        if not filtered.empty:
+            g = filtered.groupby("Brand").agg(
+                So_sale=("Listing ID", "size"), So_shop=("Seller", "nunique"),
+                Gia_giua=("Sold Price", "median"), Vi_du=("Title", "first"))
+            g = g[(g["So_sale"] >= 2) & (g["So_shop"] <= 3)]
+            g.sort_values("So_sale", ascending=False).to_excel(w, sheet_name="Brand_goi_y")
     return buf.getvalue(), filtered
 
 
@@ -124,7 +173,8 @@ if st.button("Bắt đầu thu thập", type="primary"):
         keywords = list(dict.fromkeys(k.strip().lower() for k in kw_text.split(",") if k.strip()))
         brands = {b.strip().lower() for b in brand_text.split(",") if b.strip()}
         items, used, problem = collect(start, end, keywords, limit, refresh)
-        st.session_state["result"] = (start, end, to_table(items, start, end, brands), used, problem)
+        st.session_state["result"] = (start, end, to_table(items, start, end, brands,
+                                                   {b.strip().lower() for b in skip_text.split(",") if b.strip()}), used, problem)
 
 if "result" in st.session_state:
     s, e, df, used, problem = st.session_state["result"]
