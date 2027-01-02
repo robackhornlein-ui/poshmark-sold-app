@@ -35,53 +35,62 @@ def store():  # nằm trên máy chủ: đóng tab hay tải lại trang vẫn c
 
 
 def collect(start, end, keywords, limit, refresh):
+    """Lấy và lưu theo TỪNG NGÀY: đổi khoảng ngày chỉ tải thêm ngày còn thiếu."""
     cache = store()["cache"]
+    utc_today = datetime.now(ZoneInfo("UTC")).date()
+    # API tính ngày theo UTC: cần thêm 1 ngày sau để đủ giờ New York
+    days = [start + timedelta(days=i) for i in range((end - start).days + 2)]
+    days = [d for d in days if d <= utc_today]
     if refresh:
-        for k in [k for k in cache if k[:2] == (start, end)]:
+        for k in [k for k in cache if k[0] in days]:
             del cache[k]
-    items, seen, used = [], {}, 0
+    items, seen, used, empty = [], {}, 0, []
     status = st.empty()
-    for kw in keywords:
-        page = 1
-        while True:
-            key = (start, end, kw, page)
-            if key not in cache:
-                if used >= limit:
-                    return items, used, f"Chạm giới hạn request ở từ khóa '{kw}', trang {page}. Tăng giới hạn rồi bấm lại."
-                if used:
-                    time.sleep(7)  # gói free: 10 request/phút
-                try:
-                    r = requests.get(
-                        API,
-                        headers={"Authorization": f"Bearer {st.secrets['COMPSAPI_KEY']}"},
-                        params={"source": "poshmark", "q": kw, "page": page,
-                                "start": str(start), "end": str(end + timedelta(days=1))},
-                        timeout=60,
-                    )
-                    used += 1
-                    if r.status_code != 200:
-                        return items, used, f"API báo lỗi {r.status_code} ở '{kw}': {r.text[:300]}"
-                    cache[key] = r.json()
-                except (requests.RequestException, ValueError) as e:
-                    return items, used, f"Lỗi mạng hoặc dữ liệu: {e}"
-            data = cache[key]
-            new = 0
-            for x in data.get("items", []):
-                uid = (x["item_id"], x["last_sold"])
-                if uid not in seen:
-                    seen[uid] = {**x, "_kws": [kw]}
-                    items.append(seen[uid])
-                    new += 1
-                elif kw not in seen[uid]["_kws"]:
-                    seen[uid]["_kws"].append(kw)  # giữ dòng đầu, gộp từ khóa
-            status.info(f"Từ khóa '{kw}', trang {page}: tổng {len(items)} kết quả")
-            if not data.get("next_page"):
-                break
-            # trang toàn kết quả trùng với từ khóa trước vẫn là bình thường
-            if page > 1 and data.get("items") == cache[(start, end, kw, page - 1)].get("items"):
-                return items, used, f"Trang bị lặp ở '{kw}', chưa lấy được hết."
-            page += 1
-    return items, used, None
+    for day in days:
+        for kw in keywords:
+            page, previous = 1, None
+            while True:
+                key = (day, kw, page)
+                data = cache.get(key)
+                if data is None:
+                    if used >= limit:
+                        return items, used, f"Chạm giới hạn request ở ngày {day:%d/%m}, '{kw}', trang {page}. Tăng giới hạn rồi bấm lại."
+                    if used:
+                        time.sleep(7)  # gói free: 10 request/phút
+                    try:
+                        r = requests.get(
+                            API,
+                            headers={"Authorization": f"Bearer {st.secrets['COMPSAPI_KEY']}"},
+                            params={"source": "poshmark", "q": kw, "page": page,
+                                    "start": str(day), "end": str(day)},
+                            timeout=60,
+                        )
+                        used += 1
+                        if r.status_code != 200:
+                            return items, used, f"API báo lỗi {r.status_code} ở '{kw}': {r.text[:300]}"
+                        data = r.json()
+                    except (requests.RequestException, ValueError) as e:
+                        return items, used, f"Lỗi mạng hoặc dữ liệu: {e}"
+                    # chỉ lưu ngày đã kết thúc và có dữ liệu; ngày còn đang bán thì lần sau lấy lại
+                    if day < utc_today and (data.get("items") or page > 1):
+                        cache[key] = data
+                rows = data.get("items", [])
+                if page == 1 and not rows:
+                    empty.append(f"{day:%d/%m} '{kw}'")
+                for x in rows:
+                    uid = (x["item_id"], x["last_sold"])
+                    if uid not in seen:
+                        seen[uid] = {**x, "_kws": [kw]}
+                        items.append(seen[uid])
+                    elif kw not in seen[uid]["_kws"]:
+                        seen[uid]["_kws"].append(kw)  # giữ dòng đầu, gộp từ khóa
+                status.info(f"Ngày {day:%d/%m} (UTC), '{kw}', trang {page}: tổng {len(items)} kết quả, {used} request mới")
+                if not data.get("next_page"):
+                    break
+                if rows == previous:
+                    return items, used, f"Trang bị lặp ở '{kw}', chưa lấy được hết."
+                previous, page = rows, page + 1
+    return items, used, ("Không có dữ liệu cho: " + ", ".join(empty[:8])) if empty else None
 
 
 def to_table(items, start, end, brands, extra):
